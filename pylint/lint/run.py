@@ -22,6 +22,10 @@ from pylint.config.exceptions import ArgumentPreprocessingError
 from pylint.config.utils import _preprocess_options
 from pylint.constants import full_version
 from pylint.lint.base_options import _make_run_options
+from pylint.lint.context_matrix import (
+    context_matrix_requested,
+    run_context_matrix,
+)
 from pylint.lint.pylinter import MANAGER, PyLinter
 from pylint.reporters.base_reporter import BaseReporter
 
@@ -146,6 +150,19 @@ group are mutually exclusive.",
         reporter: BaseReporter | None = None,
         exit: bool = True,  # pylint: disable=redefined-builtin
     ) -> None:
+        # Context-matrix mode is a self-contained entry point: it parses only
+        # its restricted option set, never reads auto-discovered configuration
+        # files, writes the aggregated json2 document itself and exits with the
+        # Pylint category status bits. Without --context-matrix the classic
+        # Pylint behaviour below is unchanged.
+        if context_matrix_requested(args):
+            context_matrix_exit_code = run_context_matrix(args)
+            if exit:
+                sys.exit(context_matrix_exit_code)
+            self.context_matrix_exit_code = context_matrix_exit_code
+            self.linter = None  # type: ignore[assignment]
+            return
+
         # Immediately exit if user asks for version
         if "--version" in args:
             print(full_version)

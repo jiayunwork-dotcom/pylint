@@ -1,0 +1,20 @@
+{
+    "minimal-deployment": {
+        "roots": [
+            "/workspace/examples/context_matrix/demo/app",
+            "/workspace/examples/context_matrix/demo/deploy_minimal"
+        ],
+        "files": [
+            "/workspace/examples/context_matrix/demo/app/main.py"
+        ]
+    },
+    "full-deployment": {
+        "roots": [
+            "/workspace/examples/context_matrix/demo/app",
+            "/workspace/examples/context_matrix/demo/deploy_full"
+        ],
+        "files": [
+            "/workspace/examples/context_matrix/demo/app/main.py"
+        ]
+    }
+}
