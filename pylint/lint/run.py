@@ -26,6 +26,10 @@ from pylint.lint.context_matrix import (
     context_matrix_requested,
     run_context_matrix,
 )
+from pylint.lint.pinned_plugins import (
+    pinned_plugins_requested,
+    run_pinned_plugins,
+)
 from pylint.lint.pylinter import MANAGER, PyLinter
 from pylint.reporters.base_reporter import BaseReporter
 
@@ -150,6 +154,23 @@ group are mutually exclusive.",
         reporter: BaseReporter | None = None,
         exit: bool = True,  # pylint: disable=redefined-builtin
     ) -> None:
+        # Pinned-plugin mode is a self-contained entry point: it verifies a
+        # manifest of reviewed plugin bytes, registers exactly those bytes
+        # (including their dynamically declared options), writes the json2
+        # document itself through the normal reporter pipeline and exits with
+        # the Pylint category status bits. Its strict grammar accepts only
+        # --pinned-plugins, -j/--jobs, -f/--output-format=json2,
+        # --enable/--disable and plugin-registered options; no configuration
+        # file is auto-discovered. Without --pinned-plugins the classic
+        # Pylint behaviour below is unchanged.
+        if pinned_plugins_requested(args):
+            pinned_exit_code = run_pinned_plugins(args)
+            if exit:
+                sys.exit(pinned_exit_code)
+            self.pinned_exit_code = pinned_exit_code
+            self.linter = None  # type: ignore[assignment]
+            return
+
         # Context-matrix mode is a self-contained entry point: it parses only
         # its restricted option set, never reads auto-discovered configuration
         # files, writes the aggregated json2 document itself and exits with the
