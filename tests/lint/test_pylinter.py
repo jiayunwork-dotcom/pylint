@@ -18,7 +18,7 @@ def raise_exception(*args: Any, **kwargs: Any) -> NoReturn:
     raise ValueError
 
 
-@patch.object(FileState, "iter_spurious_suppression_messages", raise_exception)
+@patch.object(FileState, "iter_final_suppression_messages", raise_exception)
 def test_crash_in_file(
     linter: PyLinter, capsys: CaptureFixture[str], tmp_path: Path
 ) -> None:

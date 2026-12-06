@@ -15,7 +15,7 @@ from pylint import reporters
 from pylint.lint.utils import _augment_sys_path
 from pylint.message import Message
 from pylint.typing import FileItem
-from pylint.utils import LinterStats, merge_stats
+from pylint.utils import FileState, LinterStats, merge_stats
 
 try:
     import multiprocessing
@@ -51,6 +51,11 @@ def _worker_initialize(
     # parent process as _worker_check_file function's return value
     _worker_linter.set_reporter(reporters.CollectingReporter())
     _worker_linter.open()
+    # This linter lives in a worker process for its whole lifetime: its
+    # checkers' close() hook is not an aggregation callback, so
+    # add_message(path=...) must stay forbidden there. Cross-file aggregation
+    # only happens in the parent process through reduce_map_data().
+    _worker_linter._is_parallel_worker = True
 
     # Re-register dynamic plugins, since the pool does not have access to the
     # astroid module that existed when the linter was pickled.
@@ -72,6 +77,7 @@ def _worker_check_single_file(
     LinterStats,
     int,
     defaultdict[str, list[Any]],
+    FileState,
 ]:
     if not _worker_linter:
         raise RuntimeError("Worker linter not yet initialised")
@@ -94,6 +100,7 @@ def _worker_check_single_file(
         _worker_linter.stats,
         _worker_linter.msg_status,
         mapreduce_data,
+        _worker_linter.file_state,
     )
 
 
@@ -117,8 +124,10 @@ def _merge_mapreduce_data(
     for checker in original_checkers:
         if checker.name in collated_map_reduce_data:
             # Assume that if the check has returned map/reduce data that it has the
-            # reducer function
-            checker.reduce_map_data(linter, collated_map_reduce_data[checker.name])
+            # reducer function. This is an aggregation callback: checkers may use
+            # it to emit late messages targeting previously analyzed files.
+            with linter._aggregation_context():
+                checker.reduce_map_data(linter, collated_map_reduce_data[checker.name])
 
 
 def check_parallel(
@@ -159,6 +168,7 @@ def check_parallel(
             stats,
             msg_status,
             mapreduce_data,
+            file_state,
         ) in executor.map(_worker_check_single_file, files):
             linter.file_state.base_name = base_name
             linter.file_state._is_base_filestate = False
@@ -168,6 +178,16 @@ def check_parallel(
             all_stats.append(stats)
             all_mapreduce_data[worker_idx].append(mapreduce_data)
             linter.msg_status |= msg_status
+            # Restore the per-file state captured by the worker so that late
+            # messages emitted during the reduce step can be judged against the
+            # configuration and source directives in effect for that file.
+            if file_state.filepath is not None:
+                abspath = str(file_state.filepath)
+                linter._file_states[abspath] = file_state
+                linter._file_state_modnames[abspath] = module
+                linter._pending_file_states.append(file_state)
 
     _merge_mapreduce_data(linter, all_mapreduce_data)
+    # Every aggregation callback has run: finalize suppression diagnostics.
+    linter._emit_suppression_messages()
     linter.stats = merge_stats([linter.stats, *all_stats])

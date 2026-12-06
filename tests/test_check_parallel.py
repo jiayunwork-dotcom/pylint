@@ -237,6 +237,7 @@ class TestCheckParallelFramework:
             stats,
             msg_status,
             _,  # mapreduce_data
+            _,  # file_state
         ) = worker_check_single_file(_gen_file_data())
         assert name == "--test-file_data-name-0--"
         assert not msgs
@@ -302,6 +303,7 @@ class TestCheckParallelFramework:
             stats,
             msg_status,
             _,  # mapreduce_data
+            _,  # file_state
         ) = worker_check_single_file(_gen_file_data())
 
         # Ensure we return the same data as the single_file_no_checkers test

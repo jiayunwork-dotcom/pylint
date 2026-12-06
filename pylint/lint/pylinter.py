@@ -128,8 +128,7 @@ MSGS: dict[str, MessageDefinitionTuple] = {
     "I0001": (
         "Unable to run raw checkers on built-in module %s",
         "raw-checker-failed",
-        "Used to inform that a built-in module has not been checked "
-        "using the raw checkers.",
+        "Used to inform that a built-in module has not been checked using the raw checkers.",
         {
             "scope": WarningScope.LINE,
             "default_enabled": False,
@@ -138,8 +137,7 @@ MSGS: dict[str, MessageDefinitionTuple] = {
     "I0010": (
         "Unable to consider inline option %r",
         "bad-inline-option",
-        "Used when an inline option is either badly formatted or can't "
-        "be used inside modules.",
+        "Used when an inline option is either badly formatted or can't be used inside modules.",
         {
             "scope": WarningScope.LINE,
             "default_enabled": False,
@@ -178,8 +176,7 @@ MSGS: dict[str, MessageDefinitionTuple] = {
     "I0021": (
         "Useless suppression of %s",
         "useless-suppression",
-        "Reported when a message is explicitly disabled for a line or "
-        "a block of code, but never triggered.",
+        "Reported when a message is explicitly disabled for a line or a block of code, but never triggered.",
         {
             "scope": WarningScope.LINE,
             "default_enabled": False,
@@ -221,8 +218,7 @@ MSGS: dict[str, MessageDefinitionTuple] = {
     "R0022": (
         "Useless option value for '%s', %s",
         "useless-option-value",
-        "Used when a value for an option that is now deleted from pylint"
-        " is encountered.",
+        "Used when a value for an option that is now deleted from pylint is encountered.",
         {
             "scope": WarningScope.LINE,
             "old_names": [("E0012", "bad-option-value")],
@@ -237,8 +233,7 @@ MSGS: dict[str, MessageDefinitionTuple] = {
     "E0014": (
         "Out-of-place setting encountered in top level configuration-section '%s' : '%s'",
         "bad-configuration-section",
-        "Used when we detect a setting in the top level of a toml configuration that"
-        " shouldn't be there.",
+        "Used when we detect a setting in the top level of a toml configuration that shouldn't be there.",
         {"scope": WarningScope.LINE},
     ),
     "E0015": (
@@ -354,6 +349,26 @@ class PyLinter(
         self.current_file: str | None = None
         self._ignore_file = False
         self._ignore_paths: list[Pattern[str]] = []
+
+        # State of every file that was successfully analyzed during the current
+        # run, keyed by its absolute path. It is used to judge messages that are
+        # emitted only after the file analysis finished (from a checker's
+        # ``close()`` or ``reduce_map_data()`` hook) against the configuration and
+        # the source inline options in effect when the file was checked, and to
+        # emit the useless-/suppressed-message diagnostics a single time.
+        self._file_states: dict[str, FileState] = {}
+        # The module name associated with each analyzed file, keyed by path.
+        self._file_state_modnames: dict[str, str] = {}
+        # Whether the linter is currently inside an aggregation callback
+        # (``close()`` in serial mode, ``reduce_map_data()`` in parallel mode),
+        # the only place where ``add_message`` may be given an explicit ``path``.
+        self._in_aggregation = False
+        # True for linter instances living in a parallel worker process. Their
+        # checkers' ``close()`` hook runs per file and is not an aggregation
+        # callback, so late messages (with an explicit ``path``) are rejected.
+        self._is_parallel_worker = False
+        # File states for which suppression diagnostics still have to be emitted.
+        self._pending_file_states: list[FileState] = []
 
         self.register_checker(self)
 
@@ -779,7 +794,9 @@ class PyLinter(
         """
         self.set_current_module(file.name, file.filepath)
         self._ignore_file = False
-        self.file_state = FileState(file.modpath, self.msgs_store, module)
+        self.file_state = FileState(
+            file.modpath, self.msgs_store, module, filepath=module.file
+        )
         # fix the current file (if the source file was not available or
         # if it's actually a c extension)
         self.current_file = module.file
@@ -789,12 +806,12 @@ class PyLinter(
         except Exception as e:
             raise astroid.AstroidError from e
 
-        # warn about spurious inline messages handling
-        spurious_messages = self.file_state.iter_spurious_suppression_messages(
-            self.msgs_store
-        )
-        for msgid, line, args in spurious_messages:
-            self.add_message(msgid, line, None, args)
+        # The file was analyzed successfully: keep its state so that messages
+        # emitted during aggregation can still be judged against it. The
+        # useless-suppression / suppressed-message diagnostics are emitted once
+        # at the end of the run (see _emit_suppression_messages), once every
+        # late message targeting this file has been accounted for.
+        self._register_file_state(module.file, file.name)
 
     def _check_file(
         self,
@@ -823,7 +840,9 @@ class PyLinter(
 
         self._ignore_file = False
 
-        self.file_state = FileState(file.modpath, self.msgs_store, ast_node)
+        self.file_state = FileState(
+            file.modpath, self.msgs_store, ast_node, filepath=ast_node.file
+        )
         # fix the current file (if the source file was not available or
         # if it's actually a c extension)
         self.current_file = ast_node.file
@@ -831,12 +850,10 @@ class PyLinter(
             check_astroid_module(ast_node)
         except Exception as e:  # pragma: no cover
             raise astroid.AstroidError from e
-        # warn about spurious inline messages handling
-        spurious_messages = self.file_state.iter_spurious_suppression_messages(
-            self.msgs_store
-        )
-        for msgid, line, args in spurious_messages:
-            self.add_message(msgid, line, None, args)
+        # Keep the state of the successfully analyzed file so that late
+        # (aggregation time) messages can be judged against it. Suppression
+        # diagnostics are handled once, at the end of the run.
+        self._register_file_state(ast_node.file, file.name)
 
     def _get_file_descr_from_stdin(self, filepath: str) -> Iterator[FileItem]:
         """Return file description (tuple of module name, file path, base name) from
@@ -960,7 +977,35 @@ class PyLinter(
         # notify global end
         self.stats.statement = walker.nbstatements
         for checker in reversed(_checkers):
-            checker.close()
+            if self._is_parallel_worker:
+                # In a parallel worker process close() is called once per file:
+                # it is not an aggregation callback and late messages with an
+                # explicit path are rejected there. Cross-file aggregation in
+                # parallel mode happens in the parent via reduce_map_data().
+                checker.close()
+            else:
+                with self._aggregation_context():
+                    checker.close()
+        # Every checker has had a chance to emit messages targeting previously
+        # analyzed files: finalize the useless-suppression / suppressed-message
+        # diagnostics of those files. Workers carry their file state back to the
+        # parent process where this finalization happens.
+        if not self._is_parallel_worker:
+            try:
+                self._emit_suppression_messages()
+            except Exception as ex:  # pylint: disable=broad-except
+                template_path = prepare_crash_report(
+                    ex, self.current_file or "", self.crash_file_path
+                )
+                msg = get_fatal_error_message(self.current_file or "", template_path)
+                if isinstance(ex, astroid.AstroidError):
+                    self.add_message(
+                        "astroid-error",
+                        args=(self.current_file, msg),
+                        confidence=HIGH,
+                    )
+                else:
+                    self.add_message("fatal", args=msg, confidence=HIGH)
 
     def get_ast(
         self, filepath: str, modname: str, data: str | None = None
@@ -1084,6 +1129,15 @@ class PyLinter(
                 self.config.extension_pkg_whitelist
             )
         self.stats.reset_message_count()
+        # A linter instance can be reused for several runs. Late (aggregation
+        # time) messages may only target files analyzed during the current run,
+        # so the per-run file state cache must start empty. In parallel workers
+        # ``open()`` runs before every checked file, which keeps the cache
+        # scoped to that file.
+        self._file_states = {}
+        self._file_state_modnames = {}
+        self._pending_file_states = []
+        self._in_aggregation = False
 
     def generate_reports(self, verbose: bool = False) -> int | None:
         """Close the whole package /module, it's time to make reports !
@@ -1154,6 +1208,116 @@ class PyLinter(
             self.reporter.display_reports(sect)
         return note
 
+    def _register_file_state(self, filepath: str | None, modname: str) -> None:
+        """Remember the state of a file that was just analyzed successfully.
+
+        This allows messages emitted later on (during aggregation) and targeted
+        at this file through ``add_message(path=...)`` to be judged with the
+        configuration and the source inline options that were in effect when the
+        file was checked. The file is not read again.
+        """
+        if filepath is None:
+            return
+        filepath = os.path.abspath(filepath)
+        self.file_state.filepath = filepath
+        self._file_states[filepath] = self.file_state
+        self._file_state_modnames[filepath] = modname
+        self._pending_file_states.append(self.file_state)
+
+    @contextlib.contextmanager
+    def _aggregation_context(self) -> Iterator[None]:
+        """Context marking an aggregation callback.
+
+        Only while this context is active may ``add_message`` be called with an
+        explicit ``path`` (a file to attach a late message to).
+        """
+        self._in_aggregation = True
+        try:
+            yield
+        finally:
+            self._in_aggregation = False
+
+    def _validate_late_message_target(
+        self, path: str, line: int | None, msgid: str
+    ) -> str:
+        """Validate the ``path`` argument of a late (aggregation time) message."""
+        if self._is_parallel_worker:
+            raise ValueError(
+                "add_message() cannot be called with an explicit 'path' in a "
+                "parallel worker process: cross-file aggregation must be done "
+                f"in reduce_map_data() (got path={path!r} for {msgid!r})"
+            )
+        if not self._in_aggregation:
+            raise ValueError(
+                "add_message() can only be called with an explicit 'path' from "
+                "a checker's close() (serial mode) or reduce_map_data() "
+                f"(parallel mode) callback, got path={path!r} for {msgid!r}"
+            )
+        abspath = os.path.abspath(path)
+        if abspath not in self._file_states:
+            raise ValueError(
+                f"Cannot add message {msgid!r} for {path!r}: no file with this "
+                "path was successfully analyzed during the current run"
+            )
+        if not isinstance(line, int) or isinstance(line, bool) or line <= 0:
+            raise ValueError(
+                f"Late message {msgid!r} for {path!r} must be given a positive integer line number, got {line!r}"
+            )
+        return abspath
+
+    @contextlib.contextmanager
+    def _late_message_file_state(self, abspath: str) -> Iterator[tuple[FileState, str]]:
+        """Temporarily restore the analysis context (module, file, configuration
+        and file state) of a previously analyzed file.
+
+        No source access callback is run and the file is not read again: only the
+        state captured while the file was checked is used.
+        """
+        file_state = self._file_states[abspath]
+        modname = self._file_state_modnames[abspath]
+        saved_current_name = self.current_name
+        saved_current_file = self.current_file
+        saved_file_state = self.file_state
+        saved_config = self.config
+        try:
+            self.current_name = modname
+            self.current_file = abspath
+            self.file_state = file_state
+            # Restore the configuration that was in effect for this file.
+            namespace = self._get_namespace_for_file(
+                Path(abspath), self._directory_namespaces
+            )
+            self.config = namespace or self._base_config
+            # Don't reset stats of a module already analyzed in this run.
+            if modname not in self.stats.by_module:
+                self.stats.init_single_module(modname)
+            yield file_state, modname
+        finally:
+            self.current_name = saved_current_name
+            self.current_file = saved_current_file
+            self.file_state = saved_file_state
+            self.config = saved_config
+
+    def _emit_suppression_messages(self) -> None:
+        """Emit the useless-suppression / suppressed-message diagnostics of all
+        analyzed files once, after every late message has been judged.
+
+        Emitting them here (rather than directly after each file) ensures that a
+        directive which only intercepts an aggregation time message is not
+        reported as useless and that suppressed-message records are deduplicated
+        per (directive, message type, line).
+        """
+        while self._pending_file_states:
+            file_state = self._pending_file_states.pop(0)
+            abspath = file_state.filepath
+            if abspath is None:
+                continue
+            with self._late_message_file_state(abspath):
+                for msgid, line, args in file_state.iter_final_suppression_messages(
+                    self.msgs_store
+                ):
+                    self.add_message(msgid, line=line, args=args)
+
     def _add_one_message(
         self,
         message_definition: MessageDefinition,
@@ -1164,6 +1328,7 @@ class PyLinter(
         col_offset: int | None,
         end_lineno: int | None,
         end_col_offset: int | None,
+        path: str | None = None,
     ) -> None:
         """After various checks have passed a single Message is
         passed to the reporter and added to stats.
@@ -1216,24 +1381,31 @@ class PyLinter(
         if args is not None:
             msg %= args
         # get module and object
-        if node is None:
+        target_abspath: str | None
+        if path is not None:
+            # Late message attached to a file analyzed earlier in the run.
             module, obj = self.current_name, ""
-            abspath = self.current_file
+            target_abspath = path
+        elif node is None:
+            module, obj = self.current_name, ""
+            target_abspath = self.current_file
         else:
             module, obj = utils.get_module_and_frameid(node)
-            abspath = node.root().file
-        if abspath is not None:
-            path = abspath.replace(self.reporter.path_strip_prefix, "", 1)
+            target_abspath = node.root().file
+        if target_abspath is not None:
+            display_path = target_abspath.replace(
+                self.reporter.path_strip_prefix, "", 1
+            )
         else:
-            path = "configuration"
+            display_path = "configuration"
         # add the message
         self.reporter.handle_message(
             Message(
                 message_definition.msgid,
                 message_definition.symbol,
                 MessageLocationTuple(
-                    abspath or "",
-                    path,
+                    target_abspath or "",
+                    display_path,
                     module or "",
                     obj,
                     line or 1,
@@ -1256,6 +1428,7 @@ class PyLinter(
         col_offset: int | None = None,
         end_lineno: int | None = None,
         end_col_offset: int | None = None,
+        path: str | None = None,
     ) -> None:
         """Adds a message given by ID or name.
 
@@ -1264,10 +1437,43 @@ class PyLinter(
         AST checkers must provide the node argument (but may optionally
         provide line if the line number is different), raw and token checkers
         must provide the line argument.
+
+        When a message can only be computed once every file has been checked,
+        a checker may emit it from its ``close()`` hook (serial mode) or its
+        ``reduce_map_data()`` hook (parallel mode) with an explicit ``path``:
+        the message is then attached to the given, previously analyzed file and
+        judged with that file's configuration and source inline directives. The
+        file is neither read again nor re-checked. ``path`` must be the absolute
+        path of a file successfully analyzed during the current run, ``line`` a
+        positive integer and ``msgid`` a registered line scoped message. Passing
+        ``path`` outside of the two aggregation callbacks raises ``ValueError``.
         """
         if confidence is None:
             confidence = interfaces.UNDEFINED
         message_definitions = self.msgs_store.get_message_definitions(msgid)
+        if path is not None:
+            abspath = self._validate_late_message_target(path, line, msgid)
+            for message_definition in message_definitions:
+                if message_definition.scope != WarningScope.LINE:
+                    raise ValueError(
+                        f"Late message {message_definition.msgid!r} for "
+                        f"{abspath!r} must be a line scoped message, got scope "
+                        f"{message_definition.scope!r}"
+                    )
+            with self._late_message_file_state(abspath):
+                for message_definition in message_definitions:
+                    self._add_one_message(
+                        message_definition,
+                        line,
+                        node,
+                        args,
+                        confidence,
+                        col_offset,
+                        end_lineno,
+                        end_col_offset,
+                        path=abspath,
+                    )
+            return
         for message_definition in message_definitions:
             self._add_one_message(
                 message_definition,

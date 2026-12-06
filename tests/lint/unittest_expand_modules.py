@@ -115,6 +115,15 @@ test_caching = {
     "isignored": False,
 }
 
+test_late_aggregation_messages = {
+    "basename": "lint",
+    "basepath": INIT_PATH,
+    "isarg": False,
+    "name": "lint.test_late_aggregation_messages",
+    "path": str(TEST_DIRECTORY / "lint/test_late_aggregation_messages.py"),
+    "isignored": False,
+}
+
 init_of_package = {
     "basename": "lint",
     "basepath": INIT_PATH,
@@ -153,6 +162,7 @@ def _list_expected_package_modules(
     return (
         init_of_package,
         test_caching,
+        test_late_aggregation_messages,
         test_pylinter,
         test_run_pylint,
         test_utils,

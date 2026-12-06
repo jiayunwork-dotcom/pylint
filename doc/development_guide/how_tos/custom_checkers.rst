@@ -306,6 +306,70 @@ of the types returned by ``get_map_data``.
 
 An example can be seen by looking at ``pylint/checkers/similar.py``.
 
+Report a Message During Aggregation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Some checks cannot decide what to report until every file of the project has
+been analyzed (cross-file consistency, duplicate detection, ...). Those
+checkers aggregate data while the files are visited and emit their messages
+from an aggregation callback:
+
+* ``close()`` when running serially (``-j 1``),
+* ``reduce_map_data()`` when running in parallel (``-j 2`` ...), in which case
+  the workers' per-file ``close()`` is *not* an aggregation callback.
+
+From those callbacks only, ``add_message`` accepts an extra ``path`` keyword
+argument to attach the message to a file analyzed earlier in the run:
+
+.. code-block:: python
+
+  class CrossFileChecker(BaseRawFileChecker):
+      msgs = {
+          "W1234": (
+              "Cross-file issue on %s",
+              "cross-file-issue",
+              "Emitted once every file has been checked.",
+          ),
+      }
+
+      def close(self) -> None:
+          if self.target_file:
+              self.linter.add_message(
+                  "cross-file-issue",
+                  line=1,
+                  args=(self.target_file,),
+                  path=self.target_file,  # absolute path of a checked file
+              )
+
+      def get_map_data(self) -> list[str]:
+          return self.seen_files
+
+      def reduce_map_data(self, linter, data: list[list[str]]) -> None:
+          for path in (file_name for chunk in data for file_name in chunk):
+              linter.add_message(
+                  "cross-file-issue", line=1, args=(path,), path=path
+              )
+
+The message is judged with the configuration and the source inline directives
+that were in effect when the target file was checked: a ``# pylint: disable=``
+directive in that file can suppress it, and a directive that never suppresses
+anything is still reported as ``useless-suppression``. The file is not read
+again and no source access callback (``process_module``, ``process_tokens``,
+astroid visits) is replayed, so rewriting the file during aggregation does not
+change the judgment.
+
+``path`` must be the absolute path of a file successfully analyzed during the
+current run, ``line`` must be a positive integer and the message must be a
+registered line scoped message. Passing ``path`` outside of ``close()`` /
+``reduce_map_data()``, or with an invalid target, raises ``ValueError``. A
+linter reused for another run only accepts files from that new run. Messages
+emitted this way are written to the reporter (including ``json2``) with the
+target file's path, module and line, and they count towards the message
+statistics and the process exit status like ordinary messages.
+
+A complete, runnable example is shipped in
+``tests/regrtest_data/late_message_plugin``.
+
 Testing a Checker
 -----------------
 Pylint is very well suited to test driven development.

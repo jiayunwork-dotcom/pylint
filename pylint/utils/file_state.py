@@ -7,7 +7,7 @@ from __future__ import annotations
 import collections
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from astroid import nodes
 
@@ -25,7 +25,16 @@ MessageStateDict = dict[str, dict[int, bool]]
 
 
 class FileState:
-    """Hold internal state specific to the currently analyzed file."""
+    """Hold internal state specific to a file that was analyzed.
+
+    The state is kept after the analysis of the file is finished so that
+    messages emitted later (e.g. from a checker's ``close()`` or
+    ``reduce_map_data()`` hook, through ``PyLinter.add_message(path=...)``) can
+    still be judged against the configuration and the source inline options
+    that were in effect when the file was checked. Only data needed for that
+    judgment is retained: the AST itself is not stored, which keeps instances
+    pickle-able for parallel linting.
+    """
 
     def __init__(
         self,
@@ -34,6 +43,8 @@ class FileState:
         node: nodes.Module | None = None,
         *,
         is_base_filestate: bool = False,
+        filepath: str | None = None,
+        effective_max_line_number: int | None = None,
     ) -> None:
         self.base_name = modname
         self._module_msgs_state: MessageStateDict = {}
@@ -42,16 +53,38 @@ class FileState:
             collections.defaultdict(set)
         )
         self._suppression_mapping: dict[tuple[str, int], int] = {}
+        # ``node`` is only used to compute block level message states (through
+        # ``set_msg_status``) and the effective max line number. It is not
+        # retained so that the state stays pickle-able.
         self._module = node
         if node:
-            self._effective_max_line_number = node.tolineno
+            self._effective_max_line_number: int | None = node.tolineno
         else:
-            self._effective_max_line_number = None
+            self._effective_max_line_number = effective_max_line_number
         self._msgs_store = msg_store
         self._is_base_filestate = is_base_filestate
         """If this FileState is the base state made during initialization of
         PyLinter.
         """
+        self.filepath = filepath
+        """Absolute path of the source file this state belongs to, or None for
+        the base file state.
+        """
+        self._spurious_messages_emitted = False
+        """Whether the useless-suppression / suppressed-message diagnostics
+        derived from this state have already been emitted.
+
+        They are emitted once, after every late (aggregation time) message
+        targeting this file has been judged, so that suppressions which only
+        intercept late messages are not reported as useless.
+        """
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        # The AST node cannot be pickled and is no longer needed once the file
+        # has been analyzed (its effective max line number has been extracted).
+        state["_module"] = None
+        return state
 
     def _set_state_on_block_lines(
         self,
@@ -222,6 +255,64 @@ class FileState:
             except KeyError:
                 pass
 
+    def get_effective_max_line_number(self) -> int | None:
+        return self._effective_max_line_number
+
+    def iter_final_suppression_messages(
+        self,
+        msgs_store: MessageDefinitionStore,
+    ) -> Iterator[
+        tuple[
+            Literal["useless-suppression", "suppressed-message"],
+            int,
+            tuple[str] | tuple[str, int],
+        ]
+    ]:
+        """Yield suppression diagnostics once all messages (including messages
+        emitted during aggregation) have been judged against this file state.
+
+        Contrary to ``iter_spurious_suppression_messages`` this deduplicates
+        ``suppressed-message`` diagnostics: for a given source directive, message
+        type and line, a single ``suppressed-message`` record is yielded even if
+        several messages of the same type were suppressed on that line. It also
+        skips states whose diagnostics were already emitted.
+        """
+        if self._spurious_messages_emitted:
+            return
+        self._spurious_messages_emitted = True
+        for warning, lines in self._raw_module_msgs_state.items():
+            for line, enable in lines.items():
+                if (
+                    not enable
+                    and (warning, line) not in self._ignored_msgs
+                    and warning not in INCOMPATIBLE_WITH_USELESS_SUPPRESSION
+                ):
+                    yield "useless-suppression", line, (
+                        msgs_store.get_msg_display_string(warning),
+                    )
+        # don't use iteritems here, _ignored_msgs may be modified by add_message
+        seen: set[tuple[str, int, int]] = set()
+        for (warning, from_), ignored_lines in list(self._ignored_msgs.items()):
+            for line in ignored_lines:
+                # A single suppressed-message per (directive line, message type,
+                # suppressed line), no matter how many messages were suppressed.
+                key = (warning, from_, line)
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield (
+                    "suppressed-message",
+                    line,
+                    (
+                        msgs_store.get_msg_display_string(warning),
+                        from_,
+                    ),
+                )
+
+    # Kept for backwards compatibility. Suppression diagnostics are now emitted
+    # once at the end of the run through ``iter_final_suppression_messages``;
+    # this retains the historical per-file behavior for external callers and
+    # tests relying on it.
     def iter_spurious_suppression_messages(
         self,
         msgs_store: MessageDefinitionStore,
@@ -245,10 +336,11 @@ class FileState:
         # don't use iteritems here, _ignored_msgs may be modified by add_message
         for (warning, from_), ignored_lines in list(self._ignored_msgs.items()):
             for line in ignored_lines:
-                yield "suppressed-message", line, (
-                    msgs_store.get_msg_display_string(warning),
-                    from_,
+                yield (
+                    "suppressed-message",
+                    line,
+                    (
+                        msgs_store.get_msg_display_string(warning),
+                        from_,
+                    ),
                 )
-
-    def get_effective_max_line_number(self) -> int | None:
-        return self._effective_max_line_number  # type: ignore[no-any-return]
